@@ -1,0 +1,361 @@
+// ==UserScript==
+// @name         Instagram sin Reels
+// @version      0.2.0
+// @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
+// @match        https://www.instagram.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+//
+// Este mismo fichero sirve para:
+//   · la app Android SinReels (se descarga desde GitHub y se inyecta al inicio de cada página)
+//   · la extensión de Chrome (world: MAIN) y como userscript (Violentmonkey/Tampermonkey)
+// Tiene que ejecutarse en el contexto de la página y ANTES que los scripts de Instagram.
+
+(() => {
+  'use strict';
+  if (window.top !== window || window.__nrLoaded) return;
+  window.__nrLoaded = true;
+
+  // ───────────────────────── Configuración ─────────────────────────
+  const CONFIG = {
+    // 'no-reels'    → Explorar se ve, pero las miniaturas de reels quedan en blanco y no clicables
+    // 'search-only' → Explorar vacío: solo queda el buscador
+    exploreMode: 'no-reels',
+    timer: {
+      sessionGapMin: 10,  // tras este tiempo fuera, la sesión vuelve a 0
+      dailyLimitMin: 60,  // límite suave diario
+      remindEveryMin: 5,  // pasado el límite, aviso cada X min de uso
+      remindLockSec: 3,   // segundos antes de poder cerrar el aviso
+    },
+    debug: true, // logs en consola con prefijo [NoReels]
+  };
+
+  const log = (...a) =>
+    CONFIG.debug && console.log('%c[NoReels]', 'color:#e1306c;font-weight:bold', ...a);
+
+  // ───────────────────────── Reescritura de rutas ─────────────────────────
+  // Feed de reels: /reels/  y pestaña de reels de un perfil: /usuario/reels/
+  const REELS_FEED_RE = /^\/(?:([\w.]+)\/)?reels\/?$/;
+  // Reel concreto: /reel/ID, /reels/ID, /usuario/reel/ID
+  const REEL_ID_RE = /^\/(?:[\w.]+\/)?reels?\/([\w-]+)\/?/;
+
+  function rewritePath(pathname) {
+    let m = pathname.match(REELS_FEED_RE);
+    if (m) return m[1] ? `/${m[1]}/` : '/';
+    m = pathname.match(REEL_ID_RE);
+    if (m) return `/p/${m[1]}/`;
+    return null;
+  }
+
+  function targetFor(url) {
+    try {
+      const u = new URL(url, location.href);
+      if (u.origin !== location.origin) return null;
+      return rewritePath(u.pathname);
+    } catch {
+      return null;
+    }
+  }
+
+  function go(target, replace) {
+    log(replace ? 'replace →' : 'assign →', target);
+    replace ? location.replace(target) : location.assign(target);
+  }
+
+  // 1) Carga directa de una URL de reel
+  {
+    const t = rewritePath(location.pathname);
+    if (t) {
+      go(t, true);
+      return;
+    }
+  }
+
+  // 2) Navegación interna de la SPA
+  for (const fn of ['pushState', 'replaceState']) {
+    const orig = history[fn];
+    history[fn] = function (state, title, url) {
+      const t = url != null ? targetFor(url) : null;
+      if (t) {
+        log(`${fn} interceptado:`, url);
+        go(t, fn === 'replaceState');
+        return;
+      }
+      const r = orig.apply(this, arguments);
+      updateSection();
+      return r;
+    };
+  }
+
+  // 3) Clicks/taps en enlaces a reels
+  window.addEventListener(
+    'click',
+    (e) => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+      if (!a) return;
+      const t = targetFor(a.href);
+      if (!t) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      log('click en reel:', a.getAttribute('href'));
+      go(t, false);
+    },
+    true
+  );
+
+  // 4) Atrás/adelante y red de seguridad
+  const check = () => {
+    const t = rewritePath(location.pathname);
+    if (t) go(t, true);
+    else updateSection();
+  };
+  window.addEventListener('popstate', check);
+  setInterval(check, 400);
+
+  // 5) Último recurso: sin scroll en cualquier visor de reels
+  const onReels = () => /\/reels?\//.test(location.pathname);
+  const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
+  window.addEventListener('wheel', (e) => onReels() && e.preventDefault(), { capture: true, passive: false });
+  window.addEventListener('touchmove', (e) => onReels() && e.preventDefault(), { capture: true, passive: false });
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (onReels() && SCROLL_KEYS.has(e.key)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    },
+    true
+  );
+
+  // ───────────────────────── Contador de tiempo ─────────────────────────
+  const T = CONFIG.timer;
+  const STORE_KEY = 'nr_timer_v1';
+  const POS_KEY = 'nr_pill_pos_v1';
+
+  const readJSON = (k) => {
+    try { return JSON.parse(localStorage.getItem(k)) || null; } catch { return null; }
+  };
+  const writeJSON = (k, v) => {
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
+  };
+  const pad = (n) => String(n).padStart(2, '0');
+  const dayKey = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+  function fmtClock(ms) {
+    const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+    return h ? `${h}:${pad(m)}:${pad(x)}` : `${m}:${pad(x)}`;
+  }
+  function fmtDur(ms) {
+    const m = Math.floor(ms / 60000);
+    return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${pad(m % 60)} min`;
+  }
+
+  let st = Object.assign({ day: '', dayMs: 0, sessMs: 0, last: 0, lastRemind: 0 }, readJSON(STORE_KEY));
+  let hostPaused = false;
+  let prevTick = Date.now();
+
+  // La app Android llama a estas funciones en onPause/onResume
+  window.__nrPause = () => { hostPaused = true; writeJSON(STORE_KEY, st); };
+  window.__nrResume = () => { hostPaused = false; prevTick = Date.now(); };
+  window.__nrStats = () => ({ ...st });
+
+  function tick() {
+    const now = Date.now();
+    const dt = now - prevTick;
+    prevTick = now;
+    if (hostPaused || document.visibilityState !== 'visible') return;
+
+    if (st.day !== dayKey()) { st.day = dayKey(); st.dayMs = 0; st.lastRemind = 0; }
+    if (!st.last || now - st.last > T.sessionGapMin * 60e3) st.sessMs = 0;
+    // Si el JS estuvo congelado (app en segundo plano), el salto no cuenta
+    if (dt > 0 && dt < 5000) { st.dayMs += dt; st.sessMs += dt; }
+    st.last = now;
+
+    writeJSON(STORE_KEY, st);
+    render();
+    maybeRemind();
+  }
+  document.addEventListener('visibilitychange', () => {
+    prevTick = Date.now();
+    if (document.visibilityState !== 'visible') writeJSON(STORE_KEY, st);
+  });
+  setInterval(tick, 1000);
+
+  // Pastilla flotante y arrastrable
+  const el = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+  let pill = null;
+
+  function place(node, x, y) {
+    const w = node.offsetWidth, h = node.offsetHeight;
+    x = Math.max(4, Math.min(innerWidth - w - 4, x));
+    y = Math.max(4, Math.min(innerHeight - h - 4, y));
+    Object.assign(node.style, { left: `${x}px`, top: `${y}px`, transform: 'none' });
+  }
+
+  function enableDrag(node) {
+    let sx = 0, sy = 0, ox = 0, oy = 0, moved = false, id = null;
+    node.addEventListener('pointerdown', (e) => {
+      id = e.pointerId;
+      node.setPointerCapture(id);
+      const r = node.getBoundingClientRect();
+      sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top; moved = false;
+    });
+    node.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== id) return;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (!moved && Math.hypot(dx, dy) < 4) return;
+      moved = true;
+      place(node, ox + dx, oy + dy);
+    });
+    const end = (e) => {
+      if (e.pointerId !== id) return;
+      id = null;
+      if (moved) {
+        const r = node.getBoundingClientRect();
+        writeJSON(POS_KEY, { x: r.left, y: r.top });
+      }
+    };
+    node.addEventListener('pointerup', end);
+    node.addEventListener('pointercancel', end);
+  }
+
+  function ensurePill() {
+    if (pill && pill.isConnected) return pill;
+    if (!document.documentElement) return null;
+    pill = el('div', { id: 'nr-pill', title: 'Arrástrame si molesto' });
+    document.documentElement.appendChild(pill);
+    enableDrag(pill);
+    const pos = readJSON(POS_KEY);
+    if (pos) requestAnimationFrame(() => place(pill, pos.x, pos.y));
+    return pill;
+  }
+  window.addEventListener('resize', () => {
+    const pos = readJSON(POS_KEY);
+    if (pill && pos) place(pill, pos.x, pos.y);
+  });
+
+  function render() {
+    const p = ensurePill();
+    if (!p) return;
+    p.textContent = `⏱ ${fmtClock(st.sessMs)} · hoy ${fmtDur(st.dayMs)}`;
+    p.classList.toggle('nr-over', st.dayMs >= T.dailyLimitMin * 60e3);
+  }
+
+  // Aviso al superar el límite
+  let modalOpen = false;
+
+  function maybeRemind() {
+    if (modalOpen) return;
+    if (st.dayMs < T.dailyLimitMin * 60e3) return;
+    if (st.lastRemind && st.dayMs - st.lastRemind < T.remindEveryMin * 60e3) return;
+    st.lastRemind = st.dayMs;
+    writeJSON(STORE_KEY, st);
+    showReminder();
+  }
+
+  function showReminder() {
+    modalOpen = true;
+    const overlay = el('div', { id: 'nr-modal' });
+    const card = el('div', { className: 'nr-card' });
+    const btn = el('button', { className: 'nr-btn', disabled: true });
+    card.append(
+      el('div', { className: 'nr-emoji', textContent: '⏰' }),
+      el('div', { className: 'nr-title', textContent: 'Has superado tu límite diario' }),
+      el('p', {
+        textContent: `Llevas ${fmtDur(st.dayMs)} en Instagram hoy (límite: ${fmtDur(T.dailyLimitMin * 60e3)}).`,
+      }),
+      el('p', { className: 'nr-sub', textContent: `Sesión actual: ${fmtClock(st.sessMs)}` }),
+      btn
+    );
+    overlay.append(card);
+    document.documentElement.appendChild(overlay);
+
+    let left = T.remindLockSec;
+    const update = () => {
+      btn.textContent = left > 0 ? `Entendido (${left})` : 'Entendido';
+      btn.disabled = left > 0;
+    };
+    update();
+    const iv = setInterval(() => { left--; update(); if (left <= 0) clearInterval(iv); }, 1000);
+    btn.addEventListener('click', () => { overlay.remove(); modalOpen = false; });
+    try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch {}
+    log('aviso de límite mostrado', fmtDur(st.dayMs));
+  }
+
+  // ───────────────────────── Estilos ─────────────────────────
+  function updateSection() {
+    const p = location.pathname;
+    const section = p.startsWith('/explore') ? 'explore' : p.startsWith('/direct') ? 'direct' : 'other';
+    const root = document.documentElement;
+    if (root && root.dataset.nrSection !== section) root.dataset.nrSection = section;
+  }
+
+  const CSS = `
+    /* Pestaña Reels (barra lateral/inferior) y pestaña Reels de los perfiles */
+    a[href="/reels/"],
+    a[href$="/reels/"] { display: none !important; }
+
+    /* Explorar, modo 'no-reels' */
+    html[data-nr-section="explore"] a[href*="/reel/"],
+    html[data-nr-section="explore"] a[href*="/reels/"] {
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
+
+    /* Explorar, modo 'search-only' */
+    html[data-nr-explore="search-only"][data-nr-section="explore"] main {
+      visibility: hidden !important;
+    }
+
+    /* Contador */
+    #nr-pill {
+      position: fixed; z-index: 2147483646;
+      top: calc(env(safe-area-inset-top, 0px) + 6px); left: 50%; transform: translateX(-50%);
+      background: #FFE600; color: #111;
+      font: 700 12px/1 system-ui, -apple-system, Roboto, sans-serif;
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+      padding: 6px 10px; border-radius: 999px;
+      box-shadow: 0 2px 8px rgba(0,0,0,.35);
+      opacity: .93; user-select: none; -webkit-user-select: none; touch-action: none;
+      cursor: grab;
+    }
+    #nr-pill.nr-over { background: #FF2D55; color: #fff; animation: nr-pulse 2s ease-in-out infinite; }
+    @keyframes nr-pulse { 50% { box-shadow: 0 0 0 6px rgba(255,45,85,.3); } }
+
+    /* Aviso */
+    #nr-modal {
+      position: fixed; inset: 0; z-index: 2147483647;
+      background: rgba(0,0,0,.78);
+      display: flex; align-items: center; justify-content: center; padding: 24px;
+      font-family: system-ui, -apple-system, Roboto, sans-serif;
+    }
+    #nr-modal .nr-card {
+      background: #18181b; color: #fafafa; border: 2px solid #FF2D55;
+      border-radius: 18px; padding: 24px 20px; max-width: 340px; width: 100%; text-align: center;
+    }
+    #nr-modal .nr-emoji { font-size: 40px; margin-bottom: 8px; }
+    #nr-modal .nr-title { font-size: 19px; font-weight: 800; margin-bottom: 10px; }
+    #nr-modal p { margin: 6px 0; font-size: 15px; line-height: 1.4; }
+    #nr-modal .nr-sub { color: #a1a1aa; font-size: 13px; }
+    #nr-modal .nr-btn {
+      margin-top: 16px; width: 100%; padding: 12px; border: 0; border-radius: 12px;
+      background: #FF2D55; color: #fff; font-size: 16px; font-weight: 700;
+    }
+    #nr-modal .nr-btn:disabled { opacity: .45; }
+  `;
+
+  function injectStyles() {
+    const root = document.documentElement;
+    if (!root) return requestAnimationFrame(injectStyles);
+    root.dataset.nrExplore = CONFIG.exploreMode;
+    updateSection();
+    const style = el('style', { id: 'no-reels-style', textContent: CSS });
+    (document.head || root).appendChild(style);
+  }
+  injectStyles();
+
+  log('activo · Explorar:', CONFIG.exploreMode, '· límite:', T.dailyLimitMin, 'min');
+})();
