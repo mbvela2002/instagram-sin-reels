@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.2.0
+// @version      0.3.0
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -114,21 +114,78 @@
   window.addEventListener('popstate', check);
   setInterval(check, 400);
 
-  // 5) Último recurso: sin scroll en cualquier visor de reels
+  // 5) Visores de reels: por URL (/reel/…) o SIN cambio de URL (el visor que se abre desde un DM).
+  //    Se detecta un vídeo a pantalla completa y se bloquean los deslizamientos verticales.
   const onReels = () => /\/reels?\//.test(location.pathname);
+  const inDirect = () => location.pathname.startsWith('/direct');
+
+  function fullscreenVideo() {
+    const vw = innerWidth, vh = innerHeight;
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      if (r.width >= vw * 0.85 && r.height >= vh * 0.6 && r.top < vh * 0.4 && r.bottom > vh * 0.6) return v;
+    }
+    return null;
+  }
+  // Solo en DMs y rutas de reels: así no afecta al scroll normal del inicio ni de Explorar
+  const viewerActive = () => onReels() || (inDirect() && !!fullscreenVideo());
+  const isOurUI = (t) => t instanceof Element && !!t.closest('#nr-pill, #nr-modal');
+
+  const swipe = { armed: false, active: false, x: 0, y: 0 };
+  const block = (e) => {
+    if (e.cancelable) e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  function swipeStart(e, x, y) {
+    swipe.armed = !isOurUI(e.target) && viewerActive();
+    swipe.active = false;
+    swipe.x = x;
+    swipe.y = y;
+  }
+  function swipeMove(e, x, y) {
+    if (!swipe.armed) return;
+    const dx = x - swipe.x, dy = y - swipe.y;
+    if (swipe.active || (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx))) {
+      if (!swipe.active) log('deslizamiento vertical bloqueado en visor de reels');
+      swipe.active = true;
+      block(e);
+    }
+  }
+  function swipeEnd(e) {
+    if (swipe.armed && swipe.active) block(e);
+    swipe.armed = swipe.active = false;
+  }
+  const pt = (e) => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+  window.addEventListener('touchstart', (e) => swipeStart(e, pt(e).clientX, pt(e).clientY), { capture: true, passive: true });
+  window.addEventListener('touchmove', (e) => swipeMove(e, pt(e).clientX, pt(e).clientY), { capture: true, passive: false });
+  window.addEventListener('touchend', swipeEnd, { capture: true, passive: false });
+  window.addEventListener('pointerdown', (e) => swipeStart(e, e.clientX, e.clientY), true);
+  window.addEventListener('pointermove', (e) => e.buttons && swipeMove(e, e.clientX, e.clientY), true);
+  window.addEventListener('pointerup', swipeEnd, true);
+  window.addEventListener('wheel', (e) => viewerActive() && block(e), { capture: true, passive: false });
+
   const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
-  window.addEventListener('wheel', (e) => onReels() && e.preventDefault(), { capture: true, passive: false });
-  window.addEventListener('touchmove', (e) => onReels() && e.preventDefault(), { capture: true, passive: false });
-  window.addEventListener(
-    'keydown',
-    (e) => {
-      if (onReels() && SCROLL_KEYS.has(e.key)) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+  window.addEventListener('keydown', (e) => viewerActive() && SCROLL_KEYS.has(e.key) && block(e), true);
+
+  // Si el visor del DM muestra un enlace visible al reel, abrirlo como publicación
+  let lastViewerRedirect = 0;
+  setInterval(() => {
+    if (!inDirect() || Date.now() - lastViewerRedirect < 5000) return;
+    if (!fullscreenVideo()) return;
+    for (const a of document.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
+      const r = a.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (!top || !(a === top || a.contains(top))) continue; // tiene que estar visible encima
+      const m = new URL(a.href, location.href).pathname.match(/\/(?:reels?|p)\/([\w-]+)/);
+      if (m) {
+        lastViewerRedirect = Date.now();
+        log('visor de reel en DM → publicación', m[1]);
+        go(`/p/${m[1]}/`, false);
+        return;
       }
-    },
-    true
-  );
+    }
+  }, 500);
 
   // ───────────────────────── Contador de tiempo ─────────────────────────
   const T = CONFIG.timer;
@@ -196,22 +253,26 @@
   }
 
   function enableDrag(node) {
-    let sx = 0, sy = 0, ox = 0, oy = 0, moved = false, id = null;
+    let sx = 0, sy = 0, ox = 0, oy = 0, moved = false, id = null, hold = null;
     node.addEventListener('pointerdown', (e) => {
       id = e.pointerId;
       node.setPointerCapture(id);
       const r = node.getBoundingClientRect();
       sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top; moved = false;
+      // Mantener pulsado 0,8 s sin mover → diagnóstico
+      hold = setTimeout(() => { hold = null; if (!moved) showDiagnostics(); }, 800);
     });
     node.addEventListener('pointermove', (e) => {
       if (e.pointerId !== id) return;
       const dx = e.clientX - sx, dy = e.clientY - sy;
       if (!moved && Math.hypot(dx, dy) < 4) return;
       moved = true;
+      clearTimeout(hold);
       place(node, ox + dx, oy + dy);
     });
     const end = (e) => {
       if (e.pointerId !== id) return;
+      clearTimeout(hold);
       id = null;
       if (moved) {
         const r = node.getBoundingClientRect();
@@ -285,6 +346,56 @@
     log('aviso de límite mostrado', fmtDur(st.dayMs));
   }
 
+  // ───────────────────────── Diagnóstico (mantener pulsada la pastilla) ─────────────────────────
+  // Resume la estructura alrededor de los vídeos sin incluir textos de mensajes.
+  function describe(n) {
+    const cs = getComputedStyle(n);
+    const attrs = [...n.attributes]
+      .map((a) => a.name)
+      .filter((x) => x === 'role' || x.startsWith('aria-') || x.startsWith('data-'))
+      .map((x) => (x === 'role' || x === 'aria-hidden' ? `${x}=${n.getAttribute(x)}` : x));
+    const r = n.getBoundingClientRect();
+    const scroll = n.scrollHeight > n.clientHeight + 5 ? ` scroll(${n.scrollHeight}/${n.clientHeight})` : '';
+    const snap = cs.scrollSnapType !== 'none' ? ` snap=${cs.scrollSnapType}` : '';
+    return `${n.tagName.toLowerCase()} [${attrs.join(',')}] ${Math.round(r.width)}x${Math.round(r.height)}@${Math.round(r.top)} ov=${cs.overflowY}${scroll}${snap}`;
+  }
+  function diagnostics() {
+    const out = [
+      `url: ${location.pathname}${location.search}`,
+      `viewport: ${innerWidth}x${innerHeight} · visor activo: ${viewerActive()}`,
+    ];
+    const vids = [...document.querySelectorAll('video')];
+    out.push(`videos: ${vids.length}`);
+    vids.slice(0, 4).forEach((v, i) => {
+      out.push(`— video ${i}`);
+      let n = v;
+      for (let d = 0; d < 14 && n && n !== document.documentElement; d++, n = n.parentElement) out.push(`  ${d}: ${describe(n)}`);
+    });
+    const links = [...document.querySelectorAll('a[href*="/reel"], a[href*="/p/"]')].slice(0, 10);
+    out.push(`enlaces reel/post: ${links.length}`);
+    links.forEach((a) => {
+      const r = a.getBoundingClientRect();
+      out.push(`  ${new URL(a.href, location.href).pathname} ${Math.round(r.width)}x${Math.round(r.height)}@${Math.round(r.top)}`);
+    });
+    return out.join('\n');
+  }
+  function showDiagnostics() {
+    if (document.getElementById('nr-modal')) return;
+    const overlay = el('div', { id: 'nr-modal' });
+    const card = el('div', { className: 'nr-card' });
+    const ta = el('textarea', { readOnly: true, value: diagnostics(), className: 'nr-diag' });
+    const copy = el('button', { className: 'nr-btn', textContent: 'Copiar' });
+    const close = el('button', { className: 'nr-btn nr-btn2', textContent: 'Cerrar' });
+    copy.addEventListener('click', () => {
+      ta.select();
+      try { document.execCommand('copy'); copy.textContent = 'Copiado ✓'; } catch { copy.textContent = 'Selecciona y copia'; }
+    });
+    close.addEventListener('click', () => overlay.remove());
+    card.append(el('div', { className: 'nr-title', textContent: 'Diagnóstico' }), ta, copy, close);
+    overlay.append(card);
+    document.documentElement.appendChild(overlay);
+  }
+
   // ───────────────────────── Estilos ─────────────────────────
   function updateSection() {
     const p = location.pathname;
@@ -345,6 +456,12 @@
       background: #FF2D55; color: #fff; font-size: 16px; font-weight: 700;
     }
     #nr-modal .nr-btn:disabled { opacity: .45; }
+    #nr-modal .nr-btn2 { background: #3f3f46; margin-top: 8px; }
+    #nr-modal .nr-diag {
+      width: 100%; height: 45vh; margin-top: 8px; box-sizing: border-box;
+      background: #09090b; color: #d4d4d8; border: 1px solid #3f3f46; border-radius: 8px;
+      font: 11px/1.35 ui-monospace, monospace; white-space: pre; padding: 8px;
+    }
   `;
 
   function injectStyles() {

@@ -29,11 +29,41 @@ class MainActivity : ComponentActivity() {
 
     private val fileChooser =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-            fileCallback?.onReceiveValue(
-                WebChromeClient.FileChooserParams.parseResult(res.resultCode, res.data)
-            )
+            fileCallback?.onReceiveValue(extractUris(res.resultCode, res.data))
             fileCallback = null
         }
+
+    /**
+     * FileChooserParams.parseResult solo mira intent.data; el selector de HyperOS (y otros)
+     * devuelve los archivos en ClipData, así que los recogemos de los dos sitios.
+     */
+    private fun extractUris(resultCode: Int, data: Intent?): Array<Uri>? {
+        if (resultCode != RESULT_OK || data == null) return null
+        val uris = mutableListOf<Uri>()
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+        }
+        if (uris.isEmpty()) data.data?.let(uris::add)
+        Log.i(TAG, "Archivos seleccionados: ${uris.size}")
+        return uris.takeIf { it.isNotEmpty() }?.toTypedArray()
+    }
+
+    private fun buildPickerIntent(params: WebChromeClient.FileChooserParams): Intent {
+        val mimes = params.acceptTypes
+            .flatMap { it.split(',') }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.contains('/') }   // descarta extensiones tipo ".jpg"
+            .distinct()
+        val content = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimes.singleOrNull() ?: "*/*"
+            if (mimes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimes.toTypedArray())
+            if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+        return Intent.createChooser(content, null)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,7 +145,7 @@ class MainActivity : ComponentActivity() {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 return try {
-                    fileChooser.launch(params.createIntent())
+                    fileChooser.launch(buildPickerIntent(params))
                     true
                 } catch (e: ActivityNotFoundException) {
                     fileCallback = null
