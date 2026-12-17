@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.3.0
+// @version      0.3.1
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -167,25 +167,6 @@
   const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
   window.addEventListener('keydown', (e) => viewerActive() && SCROLL_KEYS.has(e.key) && block(e), true);
 
-  // Si el visor del DM muestra un enlace visible al reel, abrirlo como publicación
-  let lastViewerRedirect = 0;
-  setInterval(() => {
-    if (!inDirect() || Date.now() - lastViewerRedirect < 5000) return;
-    if (!fullscreenVideo()) return;
-    for (const a of document.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]')) {
-      const r = a.getBoundingClientRect();
-      if (!r.width || !r.height) continue;
-      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      if (!top || !(a === top || a.contains(top))) continue; // tiene que estar visible encima
-      const m = new URL(a.href, location.href).pathname.match(/\/(?:reels?|p)\/([\w-]+)/);
-      if (m) {
-        lastViewerRedirect = Date.now();
-        log('visor de reel en DM → publicación', m[1]);
-        go(`/p/${m[1]}/`, false);
-        return;
-      }
-    }
-  }, 500);
 
   // ───────────────────────── Contador de tiempo ─────────────────────────
   const T = CONFIG.timer;
