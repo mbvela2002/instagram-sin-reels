@@ -101,11 +101,16 @@ class MainActivity : ComponentActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportZoom(false)
+            // Rasteriza también lo que está justo fuera de pantalla: scroll más suave, algo más de RAM
+            offscreenPreRaster = true
             // Quitamos las marcas de WebView para que Instagram sirva la web móvil normal
             userAgentString = userAgentString
                 .replace("; wv", "")
                 .replace(Regex("Version/\\d+\\.\\d+ "), "")
         }
+
+        // El proceso de renderizado del WebView no se degrada mientras la app está en primer plano
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)

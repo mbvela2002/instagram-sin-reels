@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.4.0
+// @version      0.5.0
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -112,7 +112,7 @@
     else updateSection();
   };
   window.addEventListener('popstate', check);
-  setInterval(check, 400);
+  setInterval(check, 1500); // red de seguridad; la navegación ya se intercepta arriba
 
   // 5) Visores de reels: por URL (/reel/…) o SIN cambio de URL (el visor que se abre desde un DM).
   //    Se detecta un vídeo a pantalla completa y se bloquean los deslizamientos verticales.
@@ -156,13 +156,33 @@
     swipe.armed = swipe.active = false;
   }
   const pt = (e) => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
-  window.addEventListener('touchstart', (e) => swipeStart(e, pt(e).clientX, pt(e).clientY), { capture: true, passive: true });
-  window.addEventListener('touchmove', (e) => swipeMove(e, pt(e).clientX, pt(e).clientY), { capture: true, passive: false });
-  window.addEventListener('touchend', swipeEnd, { capture: true, passive: false });
-  window.addEventListener('pointerdown', (e) => swipeStart(e, e.clientX, e.clientY), true);
-  window.addEventListener('pointermove', (e) => e.buttons && swipeMove(e, e.clientX, e.clientY), true);
-  window.addEventListener('pointerup', swipeEnd, true);
-  window.addEventListener('wheel', (e) => viewerActive() && block(e), { capture: true, passive: false });
+  // Rendimiento: un touchmove/wheel NO pasivo obliga al WebView a esperar al JS antes de cada
+  // paso de scroll. Por eso solo se registran mientras estás en DMs o en una ruta de reels;
+  // en el inicio y en Explorar el scroll va directo por el compositor.
+  const onTouchStart = (e) => swipeStart(e, pt(e).clientX, pt(e).clientY);
+  const onTouchMove = (e) => swipeMove(e, pt(e).clientX, pt(e).clientY);
+  const onPointerDown = (e) => swipeStart(e, e.clientX, e.clientY);
+  const onPointerMove = (e) => e.buttons && swipeMove(e, e.clientX, e.clientY);
+  const onWheel = (e) => viewerActive() && block(e);
+  const BLOCKERS = [
+    ['touchstart', onTouchStart, { capture: true, passive: true }],
+    ['touchmove', onTouchMove, { capture: true, passive: false }],
+    ['touchend', swipeEnd, { capture: true, passive: false }],
+    ['pointerdown', onPointerDown, true],
+    ['pointermove', onPointerMove, true],
+    ['pointerup', swipeEnd, true],
+    ['wheel', onWheel, { capture: true, passive: false }],
+  ];
+  let blockersOn = false;
+  function syncBlockers() {
+    const want = onReels() || inDirect();
+    if (want === blockersOn) return;
+    blockersOn = want;
+    for (const [type, fn, opts] of BLOCKERS) {
+      want ? window.addEventListener(type, fn, opts) : window.removeEventListener(type, fn, opts);
+    }
+    log('bloqueo de deslizamiento', want ? 'activo' : 'inactivo');
+  }
 
   // 6) Tirar para actualizar: solo en el inicio y en Explorar, con la página arriba del todo
   //    y sin ningún visor o diálogo abierto (historias, publicaciones, comentarios…).
@@ -196,7 +216,6 @@
       else if (dy < -4 || Math.abs(dx) > 16) { ptr = null; return; }
       else return;
     }
-    if (e.cancelable) e.preventDefault();
     const d = Math.min(dy * 0.5, 110);
     ptr.ready = d >= PTR_TRIGGER;
     const ind = ptrIndicator();
@@ -204,7 +223,7 @@
     ind.style.opacity = String(Math.min(1, d / PTR_TRIGGER));
     ind.style.transform = `translate(-50%, ${d - 40}px) rotate(${d * 4}deg)`;
     ind.classList.toggle('nr-ready', ptr.ready);
-  }, { capture: true, passive: false });
+  }, { capture: true, passive: true });
   window.addEventListener('touchend', () => {
     if (!ptr || !ptr.pulling) { ptr = null; return; }
     if (ptr.ready) {
@@ -215,6 +234,58 @@
     } else ptrReset();
   }, { capture: true, passive: true });
   window.addEventListener('touchcancel', ptrReset, { capture: true, passive: true });
+
+  // 7) Doble toque = me gusta (fotos, vídeos y reels abiertos como publicación).
+  //    Busca el botón de like de la publicación más cercana y lo pulsa; nunca quita un like.
+  const LIKE_LABELS = ['Me gusta', 'Like'];
+  const UNLIKE_LABELS = ['Ya no me gusta', 'Unlike'];
+  const sel = (labels) => labels.map((l) => `svg[aria-label="${l}"]`).join(',');
+
+  // El icono de like de la publicación es el más grande (los de los comentarios son pequeños)
+  function biggestIcon(root, labels) {
+    let best = null, bestW = 0;
+    for (const svg of root.querySelectorAll(sel(labels))) {
+      const w = svg.getBoundingClientRect().width;
+      if (w > bestW) { best = svg; bestW = w; }
+    }
+    return bestW >= 18 ? best : null;
+  }
+  function findLikeTarget(start) {
+    let n = start instanceof Element ? start : null;
+    for (let d = 0; n && d < 25; d++, n = n.parentElement) {
+      if (n.querySelector(sel(UNLIKE_LABELS)) && biggestIcon(n, UNLIKE_LABELS)) return { liked: true };
+      const like = biggestIcon(n, LIKE_LABELS);
+      if (like) return { liked: false, button: like.closest('[role="button"], button') || like.parentElement };
+      if (n.tagName === 'ARTICLE' || n.getAttribute('role') === 'dialog') break; // no salir de la publicación
+    }
+    return null;
+  }
+  function heartBurst(x, y) {
+    const h = el('div', { className: 'nr-heart', textContent: '❤' });
+    h.style.left = `${x}px`;
+    h.style.top = `${y}px`;
+    document.documentElement.appendChild(h);
+    setTimeout(() => h.remove(), 800);
+  }
+  let lastTap = { t: 0, x: 0, y: 0 };
+  window.addEventListener('touchend', (e) => {
+    if (e.touches.length || e.changedTouches.length !== 1) return;
+    const tch = e.changedTouches[0];
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || isOurUI(target)) return;
+    // Solo sobre medios: nunca sobre botones, enlaces o campos de texto
+    if (target.closest('a, button, [role="button"], input, textarea, [contenteditable="true"]')) return;
+    const now = Date.now();
+    const isDouble = now - lastTap.t < 320 && Math.hypot(tch.clientX - lastTap.x, tch.clientY - lastTap.y) < 40;
+    lastTap = isDouble ? { t: 0, x: 0, y: 0 } : { t: now, x: tch.clientX, y: tch.clientY };
+    if (!isDouble) return;
+    const r = findLikeTarget(target);
+    if (!r) return;
+    heartBurst(tch.clientX, tch.clientY);
+    if (r.liked) { log('doble toque: ya tenía like'); return; }
+    log('doble toque → me gusta');
+    r.button.click();
+  }, { capture: true, passive: true });
 
   const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
   window.addEventListener('keydown', (e) => viewerActive() && SCROLL_KEYS.has(e.key) && block(e), true);
@@ -246,6 +317,7 @@
   let st = Object.assign({ day: '', dayMs: 0, sessMs: 0, last: 0, lastRemind: 0 }, readJSON(STORE_KEY));
   let hostPaused = false;
   let prevTick = Date.now();
+  let lastSave = 0;
 
   // La app Android llama a estas funciones en onPause/onResume
   window.__nrPause = () => { hostPaused = true; writeJSON(STORE_KEY, st); };
@@ -264,7 +336,7 @@
     if (dt > 0 && dt < 5000) { st.dayMs += dt; st.sessMs += dt; }
     st.last = now;
 
-    writeJSON(STORE_KEY, st);
+    if (now - lastSave > 5000) { writeJSON(STORE_KEY, st); lastSave = now; }
     render();
     maybeRemind();
   }
@@ -435,6 +507,7 @@
     const section = p.startsWith('/explore') ? 'explore' : p.startsWith('/direct') ? 'direct' : 'other';
     const root = document.documentElement;
     if (root && root.dataset.nrSection !== section) root.dataset.nrSection = section;
+    syncBlockers();
   }
 
   const CSS = `
@@ -490,6 +563,21 @@
     }
     #nr-modal .nr-btn:disabled { opacity: .45; }
     #nr-modal .nr-btn2 { background: #3f3f46; margin-top: 8px; }
+
+    /* Corazón del doble toque */
+    .nr-heart {
+      position: fixed; z-index: 2147483645; pointer-events: none;
+      font-size: 90px; line-height: 1; color: #fff;
+      text-shadow: 0 4px 18px rgba(0,0,0,.45);
+      transform: translate(-50%, -50%) scale(.3); opacity: 0;
+      animation: nr-heart .8s ease-out forwards;
+    }
+    @keyframes nr-heart {
+      15% { transform: translate(-50%, -50%) scale(1.15); opacity: .95; }
+      30% { transform: translate(-50%, -50%) scale(.95); }
+      70% { transform: translate(-50%, -50%) scale(1); opacity: .95; }
+      100% { transform: translate(-50%, -70%) scale(1); opacity: 0; }
+    }
 
     /* Indicador de tirar para actualizar */
     #nr-ptr {
