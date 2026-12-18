@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.5.2
+// @version      0.6.0
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -314,6 +314,159 @@
     r.button.click();
   }, { capture: true, passive: true });
 
+  // 8) DMs: doble toque sobre un reel o publicación compartida = reaccionar ❤ al mensaje,
+  //    como en la app. El primer toque abriría el visor, así que la apertura se retrasa un
+  //    instante: si llega un segundo toque se cancela y se reacciona; si no, se abre normal.
+  const DM_DOUBLE_MS = 280;
+  let dmPending = null;
+  let lastNativeDbl = 0;
+  window.addEventListener('dblclick', () => { lastNativeDbl = Date.now(); }, true);
+  window.addEventListener('click', (e) => {
+    if (!e.isTrusted || !location.pathname.startsWith('/direct/t/')) return;
+    const btn = e.target instanceof Element ? e.target.closest('[role="article"] [role="button"]') : null;
+    if (!btn || !btn.querySelector('img, video')) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (dmPending && dmPending.btn === btn) {
+      clearTimeout(dmPending.timer);
+      dmPending = null;
+      const art = btn.closest('[role="article"]');
+      heartBurst(e.clientX, e.clientY);
+      // Si Instagram no ha recibido su propio dblclick, se lo mandamos nosotros
+      setTimeout(() => {
+        if (Date.now() - lastNativeDbl > 300) {
+          art.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, view: window, clientX: e.clientX, clientY: e.clientY }));
+        }
+        log('DM: doble toque → reacción ❤ al mensaje');
+      }, 120);
+      return;
+    }
+    if (dmPending) clearTimeout(dmPending.timer);
+    dmPending = {
+      btn,
+      timer: setTimeout(() => {
+        dmPending = null;
+        // Toque simple: abrir como siempre (este click sintético no lo interceptamos)
+        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+      }, DM_DOUBLE_MS),
+    };
+  }, true);
+
+  // 9) GIFs favoritos en el selector de GIPHY de los DMs.
+  //    Mantén pulsado un GIF → ★ guardado (o quitado). Toca un favorito → se envía.
+  //    Se guarda la búsqueda con la que lo encontraste y la huella del vídeo; al tocarlo se repite
+  //    la búsqueda y se pulsa ese mismo GIF en el selector de Instagram.
+  const FAV_KEY = 'nr_gif_favs_v1';
+  const GIF_TILE = '[aria-label="Send Animated Image"], [aria-label="Enviar imagen animada"]';
+  let favs = [];
+  setTimeout(() => { favs = readJSON(FAV_KEY) || []; }, 0); // readJSON se define más abajo
+  const saveFavs = () => writeJSON(FAV_KEY, favs);
+  const gifInput = () => document.querySelector('input[placeholder*="GIPHY" i]');
+  const tileKey = (tile) => {
+    const v = tile.querySelector('video, img');
+    const src = v ? (v.currentSrc || v.src || '') : '';
+    const m = src.match(/\/(\d+_\d+_\d+)_n\.(?:mp4|gif|webp)/);
+    return m ? m[1] : null;
+  };
+  const tileSrc = (tile) => { const v = tile.querySelector('video, img'); return v ? (v.currentSrc || v.src) : ''; };
+
+  function toast(msg) {
+    const t = el('div', { className: 'nr-toast', textContent: msg });
+    document.documentElement.appendChild(t);
+    setTimeout(() => t.remove(), 2200);
+  }
+  function setReactInput(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  // Mantener pulsado un GIF
+  let favPress = null, suppressTileClick = null;
+  window.addEventListener('touchstart', (e) => {
+    const tile = e.target instanceof Element ? e.target.closest(GIF_TILE) : null;
+    if (!tile || e.touches.length !== 1) return;
+    const x = e.touches[0].clientX, y = e.touches[0].clientY;
+    favPress = { tile, x, y, timer: setTimeout(() => {
+      favPress = null;
+      suppressTileClick = tile;
+      const key = tileKey(tile);
+      if (!key) return toast('No puedo guardar este GIF');
+      const i = favs.findIndex((f) => f.key === key);
+      if (i >= 0) { favs.splice(i, 1); toast('Quitado de favoritos'); }
+      else {
+        const input = gifInput();
+        favs.unshift({ key, term: input ? input.value.trim() : '', src: tileSrc(tile) });
+        favs = favs.slice(0, 40);
+        toast('★ Guardado en favoritos');
+      }
+      try { navigator.vibrate && navigator.vibrate(30); } catch {}
+      saveFavs();
+      renderFavs(true);
+    }, 550) };
+  }, { capture: true, passive: true });
+  window.addEventListener('touchmove', (e) => {
+    if (favPress && Math.hypot(e.touches[0].clientX - favPress.x, e.touches[0].clientY - favPress.y) > 10) { clearTimeout(favPress.timer); favPress = null; }
+  }, { capture: true, passive: true });
+  window.addEventListener('touchend', () => { if (favPress) { clearTimeout(favPress.timer); favPress = null; } }, { capture: true, passive: true });
+  window.addEventListener('contextmenu', (e) => {
+    if (e.target instanceof Element && e.target.closest(GIF_TILE)) e.preventDefault();
+  }, true);
+  window.addEventListener('click', (e) => {
+    if (!suppressTileClick) return;
+    const tile = e.target instanceof Element ? e.target.closest(GIF_TILE) : null;
+    if (tile === suppressTileClick) { e.preventDefault(); e.stopImmediatePropagation(); }
+    suppressTileClick = null;
+  }, true);
+
+  // Enviar un favorito
+  async function sendFav(f) {
+    const input = gifInput();
+    if (!input) return;
+    if (input.value.trim() !== f.term) setReactInput(input, f.term);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 5000) {
+      await new Promise((r) => setTimeout(r, 250));
+      const tile = [...document.querySelectorAll(GIF_TILE)].find((t) => tileKey(t) === f.key);
+      if (tile) {
+        if (tile.scrollIntoView) tile.scrollIntoView({ block: 'nearest' });
+        log('GIF favorito → enviar', f.key);
+        tile.click();
+        return;
+      }
+    }
+    toast(f.term ? 'No lo encuentro: búscalo y vuelve a guardarlo' : 'Ya no sale en tendencias: búscalo y guárdalo con una búsqueda');
+  }
+
+  // Tira de favoritos encima de los resultados
+  let favBar = null;
+  function renderFavs(force) {
+    const input = gifInput();
+    if (!input) { favBar = null; return; }
+    if (favBar && favBar.isConnected && !force) return;
+    if (favBar) favBar.remove();
+    favBar = el('div', { id: 'nr-favs' });
+    if (!favs.length) {
+      favBar.append(el('span', { className: 'nr-favs-hint', textContent: '★ Mantén pulsado un GIF para guardarlo en favoritos' }));
+    } else {
+      favBar.append(el('span', { className: 'nr-favs-star', textContent: '★' }));
+      for (const f of favs) {
+        const chip = el('button', { className: 'nr-fav', title: f.term || 'tendencias' });
+        const v = el('video', { src: f.src, muted: true, autoplay: true, loop: true, playsInline: true });
+        v.muted = true;
+        v.addEventListener('error', () => { v.remove(); chip.textContent = f.term || '★'; });
+        chip.append(v);
+        chip.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); sendFav(f); });
+        favBar.append(chip);
+      }
+    }
+    // Justo debajo de la fila del buscador
+    let row = input;
+    while (row.parentElement && row.parentElement.getBoundingClientRect().width < 450 && row.parentElement.querySelectorAll(GIF_TILE).length === 0) row = row.parentElement;
+    row.insertAdjacentElement('afterend', favBar);
+  }
+  setInterval(() => { if (location.pathname.startsWith('/direct')) renderFavs(false); }, 700);
+
   const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
   window.addEventListener('keydown', (e) => viewerActive() && SCROLL_KEYS.has(e.key) && block(e), true);
 
@@ -605,6 +758,25 @@
       30% { transform: translate(-50%, -50%) scale(.95); }
       70% { transform: translate(-50%, -50%) scale(1); opacity: .95; }
       100% { transform: translate(-50%, -70%) scale(1); opacity: 0; }
+    }
+
+    /* GIFs favoritos */
+    #nr-favs {
+      display: flex; gap: 6px; align-items: center; overflow-x: auto; padding: 6px 8px;
+      scrollbar-width: none; min-height: 52px; box-sizing: border-box;
+    }
+    #nr-favs::-webkit-scrollbar { display: none; }
+    #nr-favs .nr-favs-star { color: #FFB800; font-size: 18px; flex: none; }
+    #nr-favs .nr-favs-hint { color: #8e8e8e; font: 12px system-ui, sans-serif; }
+    #nr-favs .nr-fav {
+      flex: none; width: 56px; height: 44px; padding: 0; border: 0; border-radius: 6px; overflow: hidden;
+      background: #262626; color: #fff; font: 10px system-ui, sans-serif; cursor: pointer;
+    }
+    #nr-favs .nr-fav video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+    .nr-toast {
+      position: fixed; z-index: 2147483647; left: 50%; bottom: 90px; transform: translateX(-50%);
+      background: #18181b; color: #fff; padding: 8px 14px; border-radius: 999px;
+      font: 600 13px system-ui, sans-serif; box-shadow: 0 2px 10px rgba(0,0,0,.4); pointer-events: none;
     }
 
     /* Indicador de tirar para actualizar */
