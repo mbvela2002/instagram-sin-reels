@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.5.1
+// @version      0.5.2
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -38,7 +38,7 @@
   // Feed de reels: /reels/  y pestaña de reels de un perfil: /usuario/reels/
   const REELS_FEED_RE = /^\/(?:([\w.]+)\/)?reels\/?$/;
   // Reel concreto: /reel/ID, /reels/ID, /usuario/reel/ID
-  const REEL_ID_RE = /^\/(?:[\w.]+\/)?reels?\/([\w-]+)\/?/;
+  const REEL_ID_RE = /^\/(?:[\w.]+\/)?reels?\/(?!audio\/)([\w-]{6,})\/?/; // /reels/audio/… es la página de un audio, no un reel
 
   function rewritePath(pathname) {
     let m = pathname.match(REELS_FEED_RE);
@@ -539,8 +539,9 @@
 
   const CSS = `
     /* Pestaña Reels (barra lateral/inferior) y pestaña Reels de los perfiles */
+    /* (el nombre del autor en los visores también enlaza a /usuario/reels/: ese no se toca) */
     a[href="/reels/"],
-    a[href$="/reels/"] { display: none !important; }
+    a[role="tab"][href$="/reels/"] { display: none !important; }
 
     /* Explorar, modo 'no-reels' */
     html[data-nr-section="explore"] a[href*="/reel/"],
