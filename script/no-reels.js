@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.6.0
+// @version      0.7.0
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -319,8 +319,30 @@
   //    instante: si llega un segundo toque se cancela y se reacciona; si no, se abre normal.
   const DM_DOUBLE_MS = 280;
   let dmPending = null;
-  let lastNativeDbl = 0;
-  window.addEventListener('dblclick', () => { lastNativeDbl = Date.now(); }, true);
+  const REACT_BTN = '[role="button"][aria-label^="Reacciona al mensaje"], [role="button"][aria-label^="React to message"], [role="button"][aria-label^="Reaccionar"]';
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // La web reacciona así: al pasar por encima del mensaje sale "Reacciona al mensaje",
+  // que abre una barra con ❤️ 😂 😮 😢 😡 👍. Lo hacemos igual, de forma automática.
+  async function reactHeart(btn) {
+    const group = btn.closest('[role="group"]') || btn.closest('[role="article"]');
+    const findBtn = () => group.querySelector(REACT_BTN);
+    let rb = findBtn();
+    for (let i = 0; !rb && i < 6; i++) {
+      for (const t of ['pointerover', 'mouseover', 'pointerenter', 'mouseenter']) {
+        group.dispatchEvent(new MouseEvent(t, { bubbles: t.endsWith('over'), relatedTarget: document.body, view: window }));
+      }
+      await sleep(80);
+      rb = findBtn();
+    }
+    if (!rb) { toast('No he podido reaccionar a este mensaje'); log('DM: sin botón de reaccionar'); return; }
+    rb.click();
+    for (let i = 0; i < 15; i++) {
+      await sleep(80);
+      const heart = [...document.querySelectorAll('[role="dialog"] [role="button"]')].find((b) => (b.textContent || '').trim() === '❤️' || (b.textContent || '').trim() === '❤');
+      if (heart) { heart.click(); log('DM: reacción ❤ enviada'); return; }
+    }
+    toast('No he encontrado el ❤ para reaccionar');
+  }
   window.addEventListener('click', (e) => {
     if (!e.isTrusted || !location.pathname.startsWith('/direct/t/')) return;
     const btn = e.target instanceof Element ? e.target.closest('[role="article"] [role="button"]') : null;
@@ -330,15 +352,8 @@
     if (dmPending && dmPending.btn === btn) {
       clearTimeout(dmPending.timer);
       dmPending = null;
-      const art = btn.closest('[role="article"]');
       heartBurst(e.clientX, e.clientY);
-      // Si Instagram no ha recibido su propio dblclick, se lo mandamos nosotros
-      setTimeout(() => {
-        if (Date.now() - lastNativeDbl > 300) {
-          art.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, view: window, clientX: e.clientX, clientY: e.clientY }));
-        }
-        log('DM: doble toque → reacción ❤ al mensaje');
-      }, 120);
+      reactHeart(btn);
       return;
     }
     if (dmPending) clearTimeout(dmPending.timer);
@@ -357,16 +372,46 @@
   //    Se guarda la búsqueda con la que lo encontraste y la huella del vídeo; al tocarlo se repite
   //    la búsqueda y se pulsa ese mismo GIF en el selector de Instagram.
   const FAV_KEY = 'nr_gif_favs_v1';
-  const GIF_TILE = '[aria-label="Send Animated Image"], [aria-label="Enviar imagen animada"]';
+  const GIF_TILE_LABELED = '[aria-label="Send Animated Image"], [aria-label="Enviar imagen animada"], [aria-label*="GIF" i], [aria-label*="animad" i]';
   let favs = [];
   setTimeout(() => { favs = readJSON(FAV_KEY) || []; }, 0); // readJSON se define más abajo
   const saveFavs = () => writeJSON(FAV_KEY, favs);
-  const gifInput = () => document.querySelector('input[placeholder*="GIPHY" i]');
+  const gifInput = () => document.querySelector('input[placeholder*="GIPHY" i], input[placeholder*="GIF" i], input[aria-label*="GIPHY" i], input[aria-label*="GIF" i]');
+  // Caja del selector: el ancestro más grande del buscador que sigue siendo estrecho
+  function pickerBox(input) {
+    let box = input;
+    while (box.parentElement && box.parentElement.getBoundingClientRect().width <= Math.max(460, input.getBoundingClientRect().width + 40) && box.parentElement !== document.body) box = box.parentElement;
+    return box;
+  }
+  // Un "tile" es cualquier botón del selector que contenga un vídeo o una imagen
+  function tileFrom(target) {
+    if (!(target instanceof Element)) return null;
+    const labeled = target.closest(GIF_TILE_LABELED);
+    if (labeled && labeled.querySelector('video, img')) return labeled;
+    const input = gifInput();
+    if (!input) return null;
+    const box = pickerBox(input);
+    const cand = target.closest('[role="button"], button, [tabindex="0"]');
+    if (cand && box.contains(cand) && cand.querySelector('video, img') && !cand.closest('#nr-favs')) return cand;
+    if (target.matches('video, img') && box.contains(target) && !target.closest('#nr-favs')) return target.parentElement;
+    return null;
+  }
+  const allTiles = () => {
+    const input = gifInput();
+    if (!input) return [];
+    const box = pickerBox(input);
+    const set = new Set();
+    for (const m of box.querySelectorAll('video, img')) { if (!m.closest('#nr-favs')) { const t = tileFrom(m); if (t) set.add(t); } }
+    return [...set];
+  };
   const tileKey = (tile) => {
-    const v = tile.querySelector('video, img');
+    const v = tile.querySelector('video, img') || (tile.matches('video, img') ? tile : null);
     const src = v ? (v.currentSrc || v.src || '') : '';
+    if (!src) return null;
     const m = src.match(/\/(\d+_\d+_\d+)_n\.(?:mp4|gif|webp)/);
-    return m ? m[1] : null;
+    if (m) return m[1];
+    // Otros formatos (p. ej. GIPHY directo): la ruta sin parámetros
+    try { const u = new URL(src); return u.pathname.split('/').filter(Boolean).slice(-2).join('/'); } catch { return null; }
   };
   const tileSrc = (tile) => { const v = tile.querySelector('video, img'); return v ? (v.currentSrc || v.src) : ''; };
 
@@ -384,7 +429,7 @@
   // Mantener pulsado un GIF
   let favPress = null, suppressTileClick = null;
   window.addEventListener('touchstart', (e) => {
-    const tile = e.target instanceof Element ? e.target.closest(GIF_TILE) : null;
+    const tile = tileFrom(e.target);
     if (!tile || e.touches.length !== 1) return;
     const x = e.touches[0].clientX, y = e.touches[0].clientY;
     favPress = { tile, x, y, timer: setTimeout(() => {
@@ -410,12 +455,12 @@
   }, { capture: true, passive: true });
   window.addEventListener('touchend', () => { if (favPress) { clearTimeout(favPress.timer); favPress = null; } }, { capture: true, passive: true });
   window.addEventListener('contextmenu', (e) => {
-    if (e.target instanceof Element && e.target.closest(GIF_TILE)) e.preventDefault();
+    if (tileFrom(e.target)) e.preventDefault();
   }, true);
   window.addEventListener('click', (e) => {
     if (!suppressTileClick) return;
-    const tile = e.target instanceof Element ? e.target.closest(GIF_TILE) : null;
-    if (tile === suppressTileClick) { e.preventDefault(); e.stopImmediatePropagation(); }
+    const tile = tileFrom(e.target);
+    if (tile === suppressTileClick || (tile && suppressTileClick.contains(e.target))) { e.preventDefault(); e.stopImmediatePropagation(); }
     suppressTileClick = null;
   }, true);
 
@@ -427,7 +472,7 @@
     const t0 = Date.now();
     while (Date.now() - t0 < 5000) {
       await new Promise((r) => setTimeout(r, 250));
-      const tile = [...document.querySelectorAll(GIF_TILE)].find((t) => tileKey(t) === f.key);
+      const tile = allTiles().find((t) => tileKey(t) === f.key);
       if (tile) {
         if (tile.scrollIntoView) tile.scrollIntoView({ block: 'nearest' });
         log('GIF favorito → enviar', f.key);
@@ -462,10 +507,55 @@
     }
     // Justo debajo de la fila del buscador
     let row = input;
-    while (row.parentElement && row.parentElement.getBoundingClientRect().width < 450 && row.parentElement.querySelectorAll(GIF_TILE).length === 0) row = row.parentElement;
+    while (row.parentElement && row.parentElement.getBoundingClientRect().width < 460 && !row.parentElement.querySelector('video, img')) row = row.parentElement;
     row.insertAdjacentElement('afterend', favBar);
   }
   setInterval(() => { if (location.pathname.startsWith('/direct')) renderFavs(false); }, 700);
+
+  // 10) Comentarios con GIF: la web pide giphy_media_info pero muestra "disponible en la aplicación".
+  //     Si el enlace está en los datos del comentario, lo pintamos. (Las FOTOS de comentarios no
+  //     llegan a la web: para esas no hay nada que hacer.)
+  const APP_ONLY_RE = /disponible en la aplicaci[oó]n|available (?:in|on) the app|usa la aplicaci[oó]n/i;
+  function giphyUrlFromFiber(node) {
+    const fk = Object.keys(node).find((k) => k.startsWith('__reactFiber'));
+    let f = fk && node[fk];
+    const seen = new Set();
+    let found = null;
+    const dig = (o, depth) => {
+      if (found || !o || typeof o !== 'object' || depth > 6 || seen.has(o) || o instanceof Node) return;
+      seen.add(o);
+      for (const k of Object.keys(o)) {
+        if (k === 'return' || k === 'child' || k === 'sibling' || k === 'alternate' || k === 'stateNode' || k === '_owner') continue;
+        let v; try { v = o[k]; } catch { continue; }
+        if (typeof v === 'string' && /^https?:\/\/[^ ]*(giphy|fbsbx|fbcdn|cdninstagram)[^ ]*\.(gif|webp|mp4)/i.test(v) && !/t51\.2885-19/.test(v)) { found = v; return; }
+        if (v && typeof v === 'object') dig(v, depth + 1);
+        if (found) return;
+      }
+    };
+    for (let d = 0; f && d < 12 && !found; d++, f = f.return) {
+      const snap = [];
+      let st = f.memoizedState;
+      for (let i = 0; st && i < 20; i++, st = st.next) snap.push(st.memoizedState);
+      const data = snap.map((x) => x && x.snapshot && x.snapshot.data).find((x) => x && 'giphy_media_info' in x);
+      if (data) { if (data.giphy_media_info) dig(data.giphy_media_info, 0); break; }
+    }
+    return found;
+  }
+  setInterval(() => {
+    if (!/^\/(p|reel|tv)\//.test(location.pathname) && !document.querySelector('[role="dialog"]')) return;
+    for (const s of document.querySelectorAll('span, div')) {
+      if (s.children.length || s.dataset.nrGif || !APP_ONLY_RE.test(s.textContent || '') || s.textContent.length > 80) continue;
+      s.dataset.nrGif = '1';
+      const url = giphyUrlFromFiber(s);
+      if (!url) { log('comentario sin GIF recuperable'); continue; }
+      const media = /\.mp4/i.test(url)
+        ? el('video', { src: url, autoplay: true, loop: true, muted: true, playsInline: true, className: 'nr-cgif' })
+        : el('img', { src: url, className: 'nr-cgif', alt: 'GIF' });
+      if (media.tagName === 'VIDEO') media.muted = true;
+      s.replaceWith(media);
+      log('GIF de comentario recuperado');
+    }
+  }, 1200);
 
   const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
   window.addEventListener('keydown', (e) => viewerActive() && SCROLL_KEYS.has(e.key) && block(e), true);
@@ -656,6 +746,17 @@
       let n = v;
       for (let d = 0; d < 14 && n && n !== document.documentElement; d++, n = n.parentElement) out.push(`  ${d}: ${describe(n)}`);
     });
+    const inputs = [...document.querySelectorAll('input, textarea')].map((i) => `${i.tagName.toLowerCase()} ph="${i.placeholder || ''}" aria="${i.getAttribute('aria-label') || ''}"`);
+    out.push(`campos: ${inputs.length}`); inputs.slice(0, 6).forEach((x) => out.push(`  ${x}`));
+    const gi = gifInput();
+    out.push(`buscador de GIFs detectado: ${!!gi} · tiles: ${allTiles().length} · favoritos: ${favs.length}`);
+    if (gi) {
+      const box = pickerBox(gi);
+      const r = box.getBoundingClientRect();
+      out.push(`  caja ${Math.round(r.width)}x${Math.round(r.height)} · medios dentro: ${box.querySelectorAll('video, img').length}`);
+      const m = box.querySelector('video, img');
+      if (m) { let n = m; for (let d = 0; d < 5 && n; d++, n = n.parentElement) out.push(`  ${d}: ${describe(n)}`); out.push(`  clave: ${tileKey(m.parentElement)}`); }
+    }
     const links = [...document.querySelectorAll('a[href*="/reel"], a[href*="/p/"]')].slice(0, 10);
     out.push(`enlaces reel/post: ${links.length}`);
     links.forEach((a) => {
@@ -759,6 +860,8 @@
       70% { transform: translate(-50%, -50%) scale(1); opacity: .95; }
       100% { transform: translate(-50%, -70%) scale(1); opacity: 0; }
     }
+
+    .nr-cgif { display: block; max-width: 160px; max-height: 160px; border-radius: 8px; margin-top: 4px; }
 
     /* GIFs favoritos */
     #nr-favs {
