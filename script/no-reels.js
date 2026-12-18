@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.5.0
+// @version      0.5.1
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -267,17 +267,44 @@
     document.documentElement.appendChild(h);
     setTimeout(() => h.remove(), 800);
   }
-  let lastTap = { t: 0, x: 0, y: 0 };
+  // Para evitar likes sin querer, cada toque tiene que ser un toque "limpio": corto, sin mover
+  // el dedo, sin scroll entre medias, y los dos sobre la misma foto o vídeo.
+  const DT = { maxGap: 260, maxDist: 28, maxTapMs: 220, maxMove: 10 };
+  let tapStart = null;
+  let lastTap = { t: 0, x: 0, y: 0, media: null, scroll: 0 };
+  const scrollPos = () => (document.scrollingElement ? document.scrollingElement.scrollTop : scrollY);
+  const mediaOf = (t) => {
+    if (!(t instanceof Element)) return null;
+    if (t.matches('img, video')) return t;
+    // Instagram suele poner una capa transparente encima del medio: buscamos el img/video debajo
+    const box = t.closest('article, [role="dialog"]') || document;
+    const r = t.getBoundingClientRect();
+    for (const m of box.querySelectorAll('img, video')) {
+      const q = m.getBoundingClientRect();
+      if (q.width > 120 && q.height > 120 && r.left >= q.left - 2 && r.right <= q.right + 2 && r.top >= q.top - 2 && r.bottom <= q.bottom + 2) return m;
+    }
+    return null;
+  };
+  window.addEventListener('touchstart', (e) => {
+    tapStart = e.touches.length === 1 ? { t: Date.now(), x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+  }, { capture: true, passive: true });
   window.addEventListener('touchend', (e) => {
-    if (e.touches.length || e.changedTouches.length !== 1) return;
+    if (e.touches.length || e.changedTouches.length !== 1 || !tapStart) return;
     const tch = e.changedTouches[0];
+    const clean = Date.now() - tapStart.t <= DT.maxTapMs && Math.hypot(tch.clientX - tapStart.x, tch.clientY - tapStart.y) <= DT.maxMove;
+    tapStart = null;
     const target = e.target instanceof Element ? e.target : null;
-    if (!target || isOurUI(target)) return;
-    // Solo sobre medios: nunca sobre botones, enlaces o campos de texto
-    if (target.closest('a, button, [role="button"], input, textarea, [contenteditable="true"]')) return;
+    if (!clean || !target || isOurUI(target)) { lastTap.t = 0; return; }
+    // Nunca sobre botones, enlaces o campos de texto
+    if (target.closest('a, button, [role="button"], input, textarea, [contenteditable="true"]')) { lastTap.t = 0; return; }
+    const media = mediaOf(target);
+    if (!media) { lastTap.t = 0; return; }
     const now = Date.now();
-    const isDouble = now - lastTap.t < 320 && Math.hypot(tch.clientX - lastTap.x, tch.clientY - lastTap.y) < 40;
-    lastTap = isDouble ? { t: 0, x: 0, y: 0 } : { t: now, x: tch.clientX, y: tch.clientY };
+    const isDouble = now - lastTap.t <= DT.maxGap &&
+      Math.hypot(tch.clientX - lastTap.x, tch.clientY - lastTap.y) <= DT.maxDist &&
+      lastTap.media === media && Math.abs(scrollPos() - lastTap.scroll) < 4;
+    lastTap = isDouble ? { t: 0, x: 0, y: 0, media: null, scroll: 0 }
+                       : { t: now, x: tch.clientX, y: tch.clientY, media, scroll: scrollPos() };
     if (!isDouble) return;
     const r = findLikeTarget(target);
     if (!r) return;
