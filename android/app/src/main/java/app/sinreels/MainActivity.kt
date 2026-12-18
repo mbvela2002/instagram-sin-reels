@@ -18,15 +18,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var web: WebView
-    private lateinit var refresh: SwipeRefreshLayout
-
-    /** Tirar para actualizar solo en el inicio y en Explorar (en DMs el scroll es interno). */
-    @Volatile private var refreshAllowed = true
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     /** Solo se usa si el WebView del sistema no soporta inyección al inicio del documento. */
@@ -73,19 +68,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         web = WebView(this)
-        refresh = SwipeRefreshLayout(this).apply {
-            addView(web)
-            setColorSchemeColors(Color.parseColor("#FF2D55"))
-            setProgressBackgroundColorSchemeColor(Color.parseColor("#18181B"))
-            // Solo se activa si la página está arriba del todo y estamos en una ruta permitida
-            setOnChildScrollUpCallback { _, _ -> !refreshAllowed || web.scrollY > 0 }
-            setOnRefreshListener {
-                web.reload()
-                // Por si la recarga no termina de avisar
-                postDelayed({ isRefreshing = false }, 8000)
-            }
-        }
-        setContentView(refresh)
+        setContentView(web)
         configureWebView()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -150,13 +133,6 @@ class MainActivity : ComponentActivity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 CookieManager.getInstance().flush()
-                refresh.isRefreshing = false
-            }
-
-            // También se llama en la navegación interna de la SPA (pushState)
-            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                val path = url?.let { Uri.parse(it).path } ?: "/"
-                refreshAllowed = path == "/" || path.isEmpty() || path.startsWith("/explore")
             }
         }
 

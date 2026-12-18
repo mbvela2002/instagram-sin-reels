@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Instagram sin Reels
-// @version      0.3.1
+// @version      0.4.0
 // @description  Quita Reels, abre cualquier reel como publicación (sin feed deslizable) y muestra cuánto tiempo llevas en Instagram.
 // @match        https://www.instagram.com/*
 // @run-at       document-start
@@ -163,6 +163,58 @@
   window.addEventListener('pointermove', (e) => e.buttons && swipeMove(e, e.clientX, e.clientY), true);
   window.addEventListener('pointerup', swipeEnd, true);
   window.addEventListener('wheel', (e) => viewerActive() && block(e), { capture: true, passive: false });
+
+  // 6) Tirar para actualizar: solo en el inicio y en Explorar, con la página arriba del todo
+  //    y sin ningún visor o diálogo abierto (historias, publicaciones, comentarios…).
+  const PTR_TRIGGER = 70; // px de recorrido del indicador para recargar
+  const ptrAllowed = () =>
+    (location.pathname === '/' || location.pathname.startsWith('/explore')) &&
+    (document.scrollingElement ? document.scrollingElement.scrollTop : scrollY) <= 0 &&
+    !document.querySelector('[role="dialog"]');
+  let ptr = null, ptrEl = null;
+
+  function ptrIndicator() {
+    if (ptrEl && ptrEl.isConnected) return ptrEl;
+    ptrEl = el('div', { id: 'nr-ptr' });
+    document.documentElement.appendChild(ptrEl);
+    return ptrEl;
+  }
+  function ptrReset() {
+    if (ptrEl) { ptrEl.style.transition = 'transform .2s, opacity .2s'; ptrEl.style.opacity = '0'; ptrEl.style.transform = 'translate(-50%, -60px)'; }
+    ptr = null;
+  }
+  window.addEventListener('touchstart', (e) => {
+    ptr = null;
+    if (e.touches.length !== 1 || isOurUI(e.target) || !ptrAllowed()) return;
+    ptr = { x0: e.touches[0].clientX, y0: e.touches[0].clientY, pulling: false, ready: false };
+  }, { capture: true, passive: true });
+  window.addEventListener('touchmove', (e) => {
+    if (!ptr) return;
+    const dx = e.touches[0].clientX - ptr.x0, dy = e.touches[0].clientY - ptr.y0;
+    if (!ptr.pulling) {
+      if (dy > 12 && dy > Math.abs(dx) * 1.5 && ptrAllowed()) ptr.pulling = true;
+      else if (dy < -4 || Math.abs(dx) > 16) { ptr = null; return; }
+      else return;
+    }
+    if (e.cancelable) e.preventDefault();
+    const d = Math.min(dy * 0.5, 110);
+    ptr.ready = d >= PTR_TRIGGER;
+    const ind = ptrIndicator();
+    ind.style.transition = 'none';
+    ind.style.opacity = String(Math.min(1, d / PTR_TRIGGER));
+    ind.style.transform = `translate(-50%, ${d - 40}px) rotate(${d * 4}deg)`;
+    ind.classList.toggle('nr-ready', ptr.ready);
+  }, { capture: true, passive: false });
+  window.addEventListener('touchend', () => {
+    if (!ptr || !ptr.pulling) { ptr = null; return; }
+    if (ptr.ready) {
+      ptrIndicator().classList.add('nr-spin');
+      log('tirar para actualizar → recarga');
+      location.reload();
+      ptr = null;
+    } else ptrReset();
+  }, { capture: true, passive: true });
+  window.addEventListener('touchcancel', ptrReset, { capture: true, passive: true });
 
   const SCROLL_KEYS = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'j', 'k']);
   window.addEventListener('keydown', (e) => viewerActive() && SCROLL_KEYS.has(e.key) && block(e), true);
@@ -438,6 +490,18 @@
     }
     #nr-modal .nr-btn:disabled { opacity: .45; }
     #nr-modal .nr-btn2 { background: #3f3f46; margin-top: 8px; }
+
+    /* Indicador de tirar para actualizar */
+    #nr-ptr {
+      position: fixed; z-index: 2147483645; top: 0; left: 50%;
+      width: 34px; height: 34px; box-sizing: border-box; border-radius: 50%;
+      background: #18181b; border: 3px solid #3f3f46; border-top-color: #FF2D55;
+      box-shadow: 0 2px 8px rgba(0,0,0,.4);
+      transform: translate(-50%, -60px); opacity: 0; pointer-events: none;
+    }
+    #nr-ptr.nr-ready { border-color: #FF2D55; border-top-color: #FFE600; }
+    #nr-ptr.nr-spin { animation: nr-spin .7s linear infinite; }
+    @keyframes nr-spin { from { rotate: 0deg; } to { rotate: 360deg; } }
     #nr-modal .nr-diag {
       width: 100%; height: 45vh; margin-top: 8px; box-sizing: border-box;
       background: #09090b; color: #d4d4d8; border: 1px solid #3f3f46; border-radius: 8px;
